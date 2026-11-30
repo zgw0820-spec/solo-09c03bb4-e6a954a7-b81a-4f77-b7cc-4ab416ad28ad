@@ -53,6 +53,14 @@
         <span><i class="dot dot-retain"></i>保留期（仅下行）</span>
         <span class="legend-note">同一 C-VID 可出现在不同 S-VID 下，组合 (S,C) 才是选口键</span>
       </div>
+
+      <div class="port-times">
+        <div class="panel-subhead">
+          <h3>端口最近收发时间</h3>
+          <span class="hint">仅当输出完成时原绑定/保留项仍有效才更新</span>
+        </div>
+        <div id="port-times" class="port-time-grid"></div>
+      </div>
     </section>
 
     <!-- ============================ controls ============================ -->
@@ -120,19 +128,53 @@
           placeholder="ff ff ff ff ff ff 00 11 22 33 44 55 81 00 00 0a 08 00 ..."></textarea>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">送入交换机</button>
+          <button type="button" class="btn btn-chip" data-preset="uplink-long">生成长帧（上行）</button>
+          <button type="button" class="btn btn-chip" data-preset="downlink-long">生成长帧（下行）</button>
           <span class="hint" id="frame-len"></span>
         </div>
+        <p class="hint form-note">
+          多个窗口可同时点“送入交换机”：长帧停在解码/组帧阶段时，短帧试发和换绑仍会立即完成。
+          每帧结果按提交顺序追加到下方“各帧结果”。
+        </p>
       </form>
+
+      <div class="divider"></div>
+
+      <div class="panel-subhead">
+        <h3>并发验证 · 长帧阶段闸门</h3>
+        <span class="hint" id="gate-summary">闸门空闲</span>
+      </div>
+      <div class="gate-grid">
+        <div class="gate-row">
+          <span class="gate-stage">解码 decode</span>
+          <button type="button" class="btn btn-chip" data-gate="pause" data-stage="decode">暂停解码（仅长帧）</button>
+          <button type="button" class="btn btn-chip" data-gate="resume" data-stage="decode">恢复解码</button>
+          <span class="gate-stat" id="gate-decode-stat">0 驻留 / 0 放行</span>
+        </div>
+        <div class="gate-row">
+          <span class="gate-stage">组帧 assemble</span>
+          <button type="button" class="btn btn-chip" data-gate="pause" data-stage="assemble">暂停组帧（仅长帧）</button>
+          <button type="button" class="btn btn-chip" data-gate="resume" data-stage="assemble">恢复组帧</button>
+          <span class="gate-stat" id="gate-assemble-stat">0 驻留 / 0 放行</span>
+        </div>
+        <p class="hint form-note">
+          暂停后送入一帧长帧（≥ <span id="long-threshold">128</span> 字节），它会驻留在对应阶段；
+          此时在另一窗口试发短帧或提交换绑，均可先完成。恢复后长帧才继续，并按输出完成时刻校验原绑定/保留项。
+        </p>
+      </div>
     </section>
 
     <!-- ============================ result ============================ -->
     <section class="panel result-panel">
       <div class="panel-head">
-        <h2>转发结果</h2>
-        <span id="result-badge" class="badge badge-idle">等待注入</span>
+        <h2>各帧结果</h2>
+        <span class="hint">
+          <span id="result-badge" class="badge badge-idle">等待注入</span>
+          <button type="button" id="clear-results" class="btn btn-chip">清空结果</button>
+        </span>
       </div>
       <div id="result" class="result-body">
-        <p class="muted">从接入口或上联送入一帧，查看出口、输出帧或丢弃原因。</p>
+        <p class="muted">从接入口或上联送入一帧，查看出口、输出帧、完成时刻校验或丢弃原因。并发试帧的结果会逐条追加。</p>
       </div>
     </section>
 

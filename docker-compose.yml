@@ -8,4 +8,7 @@ services:
     environment:
       # Default retention window (seconds) for a rebound pair.
       QINQ_RETENTION_SECONDS: "${QINQ_RETENTION_SECONDS:-30}"
+      # Frames at least this many bytes long are eligible for the
+      # decode/assemble stage gate used by the concurrency drill.
+      QINQ_LONG_FRAME_BYTES: "${QINQ_LONG_FRAME_BYTES:-128}"
     restart: unless-stopped

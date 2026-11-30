@@ -25,9 +25,11 @@ class FakeClock:
         self.t += seconds
 
 
-def make_switch(retention: float = 30.0, clock: FakeClock | None = None) -> Switch:
+def make_switch(retention: float = 30.0, clock: FakeClock | None = None,
+                long_frame_bytes: int = 128) -> Switch:
     clock = clock or FakeClock()
-    return Switch(PORTS, default_retention=retention, clock=clock)
+    return Switch(PORTS, default_retention=retention, clock=clock,
+                  long_frame_bytes=long_frame_bytes)
 
 
 def tag(tpid: int, vid: int, pcp: int = 0, dei: int = 0) -> str:
@@ -43,6 +45,16 @@ def access_frame(cvid: int | None, pcp: int = 0, payload: str = "deadbeef") -> s
     if cvid is None:
         return head + "0800" + payload
     return head + tag(0x8100, cvid, pcp) + "0800" + payload
+
+
+def long_access_frame(cvid: int | None, payload_bytes: int = 300) -> str:
+    """Oversized access-side frame; payload makes it cross the long-frame gate."""
+    return access_frame(cvid, payload=("ab" * payload_bytes))
+
+
+def long_downlink_frame(svid: int, cvid: int, payload_bytes: int = 300) -> str:
+    """Oversized double-tagged downlink frame."""
+    return downlink_frame(svid, cvid, payload="cd" * payload_bytes)
 
 
 def downlink_frame(svid: int, cvid: int, payload: str = "deadbeef") -> str:

@@ -37,13 +37,38 @@ Conflict rules
     port, is rejected (*keeps the requester's existing forwarding intact*).
     Kept pairs are never silently stolen.
 
+Pipelined forwarding (long frames must not block short frames / rebinds)
+------------------------------------------------------------------------
+    A frame that has already selected an egress must be framed against the
+    binding or retention entry that was in force *at decision time*, and the
+    forwarding event records the port and double tags seen at that moment.
+    To guarantee that while another window keeps sending short frames or
+    rebinding, ``forward`` is split into four stages:
+
+        1. decode  — hex / VLAN parsing, WITHOUT the engine lock
+        2. decide  — under the lock: pick the egress, snapshot the exact
+                     Binding/Retention object, log the forwarding event
+        3. assemble— build the output frame, WITHOUT the engine lock
+        4. finish  — under the lock at output-completion time: if the exact
+                     original entry is still in force, update the port's
+                     last-frame time; otherwise leave only the original event
+
+    Because decode and assemble run lock-free, a long frame being decoded or
+    assembled never blocks short-frame trials or rebinds.  If the original
+    entry lapsed in the meantime (rebind, retention expiry, reclaim,
+    release, unbind), the frame keeps its original output and original
+    forwarding event, but the port's last-frame time is NOT updated — even
+    if the same port has meanwhile acquired the same pair again.
+
+    For verification, long frames can be held at the decode/assemble stage
+    via :class:`StageGate` (see ``/api/debug/gate``).  Only frames at least
+    ``long_frame_bytes`` long are ever held; short frames always flow.
+
 Ordering
 --------
-    The engine is single-threaded per call and all state mutation happens
-    under one RLock, so a frame is always handled against one consistent
-    snapshot of the binding table.  Retention expiry is evaluated lazily
-    on every access (and eagerly by the sweeper endpoint), using a
-    monotonic clock.
+    All state mutation happens under one RLock; retention expiry is
+    evaluated lazily on every access (and eagerly by the sweeper endpoint),
+    using a monotonic clock.
 """
 
 from __future__ import annotations
@@ -51,10 +76,13 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
 from . import vlan
 
 Pair = Tuple[int, int]  # (svid, cvid)
+
+VALID_STAGES = ("decode", "assemble")
 
 
 class EngineError(Exception):
@@ -99,7 +127,8 @@ class Port:
     service_vlan: Optional[int] = None      # outer S-VID used towards uplink
     active: Optional[Binding] = None
     retained: List[Retention] = field(default_factory=list)
-    last_frame_at: Optional[float] = None
+    last_frame_at: Optional[float] = None   # monotonic clock
+    last_frame_wall: Optional[float] = None  # wall clock, for human display
 
     @property
     def bound(self) -> bool:
@@ -121,6 +150,10 @@ class Decision:
     output_tags: Optional[dict]
     detail: str
     at: float
+    # Pipeline bookkeeping (the API exposes these too).
+    decided_at: Optional[float] = None
+    completed_at: Optional[float] = None
+    entry_valid_at_completion: Optional[bool] = None
 
     def to_dict(self) -> dict:
         return {
@@ -135,6 +168,90 @@ class Decision:
             "output_tags": self.output_tags,
             "detail": self.detail,
             "at": self.at,
+            "decided_at": self.decided_at,
+            "completed_at": self.completed_at,
+            "entry_valid_at_completion": self.entry_valid_at_completion,
+        }
+
+
+@dataclass
+class ForwardPlan:
+    """Immutable snapshot captured at decision time for lock-free assembly."""
+
+    kind: str                       # "uplink" / "downlink"
+    ingress_port: str
+    egress_port: str
+    pair: Pair
+    state: str                      # "active" / "retained"
+    # Object identity of the entry that was in force at decision time.
+    entry: object
+    # Everything needed to rebuild the output frame without touching state.
+    frame: vlan.ParsedFrame
+    inner: vlan.VlanTag
+    decided_at: float
+    detail: str
+
+
+class StageGate:
+    """Test/debug barrier that parks *long* frames at a pipeline stage.
+
+    Short frames are never held, so while a long frame is parked the engine
+    keeps serving short-frame trials and rebinds.  ``paused`` is a plain
+    bool; parked threads wait on a per-stage :class:`threading.Event`.
+    """
+
+    def __init__(self) -> None:
+        self._paused = {"decode": False, "assemble": False}
+        self._events = {
+            "decode": threading.Event(),
+            "assemble": threading.Event(),
+        }
+        self.parked = {"decode": 0, "assemble": 0}
+        self.released = {"decode": 0, "assemble": 0}
+        for ev in self._events.values():
+            ev.set()
+        # Guards only the counters; never taken from inside the engine lock.
+        self._counter_lock = threading.Lock()
+
+    def is_paused(self, stage: str) -> bool:
+        return bool(self._paused[stage])
+
+    def pause(self, stage: str) -> None:
+        self._paused[stage] = True
+        self._events[stage].clear()
+
+    def resume(self, stage: str) -> None:
+        self._paused[stage] = False
+        self._events[stage].set()
+
+    def reset(self) -> None:
+        for stage in VALID_STAGES:
+            self._paused[stage] = False
+            self._events[stage].set()
+            self.parked[stage] = 0
+            self.released[stage] = 0
+
+    def maybe_park(self, stage: str, is_long: bool) -> bool:
+        """Block while the stage is paused and this is a long frame.
+
+        Returns True if the frame was actually parked at least once.
+        """
+        if not is_long or not self._paused[stage]:
+            return False
+        with self._counter_lock:
+            self.parked[stage] += 1
+        # Re-check the flag after registering, so a concurrent resume is not
+        # lost and tests can rely on the counter before releasing.
+        self._events[stage].wait()
+        with self._counter_lock:
+            self.released[stage] += 1
+        return True
+
+    def status(self) -> dict:
+        return {
+            "paused": dict(self._paused),
+            "parked": dict(self.parked),
+            "released": dict(self.released),
         }
 
 
@@ -145,16 +262,23 @@ def _pair_dict(pair: Optional[Pair]) -> Optional[dict]:
 
 
 class Switch:
-    """The QinQ drill switch.  All public methods are thread-safe."""
+    """The QinQ drill switch.  All state-mutating methods are thread-safe."""
 
     def __init__(self, ports: List[str], default_retention: float = 30.0,
-                 clock=time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], float] = time.time,
+                 long_frame_bytes: int = 128) -> None:
         self._lock = threading.RLock()
         self._clock = clock
+        self._wall_clock = wall_clock
         self.ports: Dict[str, Port] = {name: Port(name=name) for name in ports}
         self.default_retention = float(default_retention)
         self.events: List[dict] = []
         self.max_events = 500
+        # Frames at least this many bytes are treated as "long frames" which
+        # the decode/assemble StageGate may hold.
+        self.long_frame_bytes = int(long_frame_bytes)
+        self.gate = StageGate()
         # Bounded memory of pairs whose retention window lapsed, used only to
         # give downlink drops the precise "expired" reason instead of "unknown".
         self._expired: Dict[Pair, float] = {}
@@ -407,22 +531,52 @@ class Switch:
             return self._snapshot()
 
     # ------------------------------------------------------------ forwarding
-    def forward(self, ingress: str, frame_hex: str) -> Decision:
-        with self._lock:
-            self._sweep_locked()
-            return self._forward_locked(ingress, frame_hex)
+    def _is_long_frame(self, frame_hex: str) -> bool:
+        """Length check that never raises on malformed input."""
+        try:
+            nibbles = sum(1 for ch in frame_hex if ch.isalnum())
+            return (nibbles // 2) >= self.long_frame_bytes
+        except (TypeError, AttributeError):
+            return False
 
-    def _forward_locked(self, ingress: str, frame_hex: str) -> Decision:
-        now = self._now()
+    def forward(self, ingress: str, frame_hex: str) -> Decision:
+        """Run one frame through the four-stage pipeline.
+
+        Stages 1 (decode) and 3 (assemble) execute WITHOUT the engine lock,
+        so a parked long frame cannot block short frames or rebinds; the
+        decision (2) and output-completion (4) stages are short locked
+        sections that snapshot and re-validate the binding table.
+        """
+        # Stage 1 — decode, lock-free (may park long frames).
+        self.gate.maybe_park("decode", self._is_long_frame(frame_hex))
         try:
             frame = vlan.parse_frame_hex(frame_hex)
         except vlan.FrameError as exc:
-            return self._drop(ingress, "bad_frame", str(exc), now,
-                              direction=self._direction(ingress))
-        direction = self._direction(ingress)
-        if direction == "downlink":
-            return self._forward_downlink(frame, now)
-        return self._forward_uplink(ingress, frame, now)
+            # Drop bookkeeping is a tiny locked section.
+            with self._lock:
+                now = self._now()
+                return self._drop(ingress, "bad_frame", str(exc), now,
+                                  direction=self._direction(ingress))
+
+        # Stage 2 — decide under the lock: one consistent snapshot.
+        with self._lock:
+            self._sweep_locked()
+            outcome = self._decide_locked(ingress, frame, self._now())
+        if isinstance(outcome, Decision):
+            # A drop needs no assembly; its event was already logged.
+            return outcome
+
+        # Stage 3 — assemble, lock-free (may park long frames).
+        self.gate.maybe_park("assemble",
+                             len(frame.raw) >= self.long_frame_bytes)
+        output_hex, output_tags = self._assemble(outcome)
+
+        # Stage 4 — output completion under the lock.
+        with self._lock:
+            # Lazy expiry may retire the retained entry the frame used.
+            self._sweep_locked()
+            return self._finalize_locked(outcome, output_hex, output_tags,
+                                         self._now())
 
     def _direction(self, ingress: str) -> str:
         if ingress == "uplink":
@@ -438,10 +592,19 @@ class Switch:
             egress_port=egress, ingress_binding=ingress_binding,
             egress_binding=None, drop_reason=reason, output_frame=None,
             output_tags=None, detail=detail, at=now,
+            decided_at=now, completed_at=now,
+            entry_valid_at_completion=None,
         )
 
-    def _forward_uplink(self, ingress: str, frame: vlan.ParsedFrame,
-                        now: float) -> Decision:
+    def _decide_locked(self, ingress: str, frame: vlan.ParsedFrame,
+                       now: float):
+        """Return a ForwardPlan (forward) or Decision (drop)."""
+        direction = self._direction(ingress)
+        if direction == "downlink":
+            return self._decide_downlink(frame, now)
+        return self._decide_uplink(ingress, frame, now)
+
+    def _decide_uplink(self, ingress: str, frame: vlan.ParsedFrame, now: float):
         port = self.ports.get(ingress)
         if port is None:
             return self._drop(ingress, "UNKNOWN_PORT",
@@ -450,7 +613,8 @@ class Switch:
             return self._drop(ingress, "PORT_UNBOUND",
                               f"port {ingress} has no binding", now,
                               direction="uplink")
-        pair = port.active.pair
+        binding = port.active
+        pair = binding.pair
 
         # Access-side frames must either be untagged or carry the bound C-VID
         # as a single 802.1Q tag.  Anything else is a customer misconfig.
@@ -471,21 +635,17 @@ class Switch:
         else:
             inner = vlan.VlanTag(tpid=vlan.INNER_TPID, pcp=0, dei=0, vid=pair[1])
 
-        outer = vlan.VlanTag(tpid=vlan.OUTER_TPID, pcp=0, dei=0, vid=pair[0])
-        out = vlan.build_frame(frame.dst, frame.src, [outer, inner],
-                               frame.ethertype, frame.payload)
-        port.last_frame_at = now
+        # The forwarding event records the port and double tags in force at
+        # decision time; output completion never rewrites it.
         self._log("forward", direction="uplink", port=ingress, pair=list(pair))
-        return Decision(
-            action="forward", direction="uplink", ingress_port=ingress,
-            egress_port="uplink", ingress_binding=pair, egress_binding=pair,
-            drop_reason=None, output_frame=out.hex(), output_tags={
-                "outer": outer.to_dict(), "inner": inner.to_dict()},
+        return ForwardPlan(
+            kind="uplink", ingress_port=ingress, egress_port="uplink",
+            pair=pair, state="active", entry=binding, frame=frame,
+            inner=inner, decided_at=now,
             detail=f"push 802.1ad S-VID {pair[0]} over C-VID {pair[1]}",
-            at=now,
         )
 
-    def _forward_downlink(self, frame: vlan.ParsedFrame, now: float) -> Decision:
+    def _decide_downlink(self, frame: vlan.ParsedFrame, now: float):
         if len(frame.tags) < 2:
             return self._drop("uplink", "MISSING_QINQ_TAGS",
                               "downlink requires 802.1ad + 802.1Q double tag",
@@ -505,50 +665,96 @@ class Switch:
                               now, direction="downlink")
         pair = (outer.vid, inner.vid)
 
-        port = self._find_active_port_locked(pair)
-        if port is not None:
-            return self._strip_and_deliver(port, frame, pair, now,
-                                           state="active")
-        ret = self._find_retention_locked(pair)
-        if ret is not None:
-            port = self.ports[ret.port]
-            return self._strip_and_deliver(port, frame, pair, now,
-                                           state="retained")
-        if pair in self._expired:
-            when = self._expired[pair]
-            self._log("drop", ingress="uplink", reason="OLD_PAIR_EXPIRED",
-                      pair=list(pair))
-            return self._drop(
-                "uplink", "OLD_PAIR_EXPIRED",
-                f"pair ({pair[0]},{pair[1]}) was retained until "
-                f"{when:.1f} and has since expired; not re-allocated -> drop",
-                now, direction="downlink")
-        self._log("drop", ingress="uplink", reason="NO_SUCH_PAIR",
-                  pair=list(pair))
-        return self._drop(
-            "uplink", "NO_SUCH_PAIR",
-            f"pair ({pair[0]},{pair[1]}) is not assigned to any access port",
-            now, direction="downlink")
+        active_port = self._find_active_port_locked(pair)
+        if active_port is not None:
+            entry = active_port.active
+            state = "active"
+            egress = active_port.name
+        else:
+            ret = self._find_retention_locked(pair)
+            if ret is not None:
+                entry = ret
+                state = "retained"
+                egress = ret.port
+            else:
+                if pair in self._expired:
+                    when = self._expired[pair]
+                    self._log("drop", ingress="uplink",
+                              reason="OLD_PAIR_EXPIRED", pair=list(pair))
+                    return self._drop(
+                        "uplink", "OLD_PAIR_EXPIRED",
+                        f"pair ({pair[0]},{pair[1]}) was retained until "
+                        f"{when:.1f} and has since expired; not re-allocated -> drop",
+                        now, direction="downlink")
+                self._log("drop", ingress="uplink", reason="NO_SUCH_PAIR",
+                          pair=list(pair))
+                return self._drop(
+                    "uplink", "NO_SUCH_PAIR",
+                    f"pair ({pair[0]},{pair[1]}) is not assigned to any access port",
+                    now, direction="downlink")
 
-    def _strip_and_deliver(self, port: Port, frame: vlan.ParsedFrame,
-                           pair: Pair, now: float, state: str) -> Decision:
-        # Remove the outer 802.1ad tag and re-emit the inner tag as 802.1Q.
-        inner = frame.inner
-        access_tag = vlan.VlanTag(tpid=vlan.ETHERTYPE_8021Q, pcp=inner.pcp,
-                                  dei=inner.dei, vid=inner.vid)
+        # Record the forwarding event against the decision-time snapshot.
+        self._log("forward", direction="downlink", port=egress,
+                  pair=list(pair), state=state)
+        return ForwardPlan(
+            kind="downlink", ingress_port="uplink", egress_port=egress,
+            pair=pair, state=state, entry=entry, frame=frame,
+            inner=inner, decided_at=now,
+            detail=(f"pop 802.1ad outer; deliver C-VID {pair[1]} to {egress} "
+                    f"({state})"),
+        )
+
+    def _assemble(self, plan: ForwardPlan) -> Tuple[str, dict]:
+        """Pure output construction; touches no engine state (lock-free)."""
+        frame = plan.frame
+        if plan.kind == "uplink":
+            outer = vlan.VlanTag(tpid=vlan.OUTER_TPID, pcp=0, dei=0,
+                                 vid=plan.pair[0])
+            out = vlan.build_frame(frame.dst, frame.src, [outer, plan.inner],
+                                   frame.ethertype, frame.payload)
+            return out.hex(), {
+                "outer": outer.to_dict(),
+                "inner": plan.inner.to_dict(),
+            }
+        # Downlink: remove the outer 802.1ad tag and re-emit the inner tag
+        # as 802.1Q on the access side.
+        access_tag = vlan.VlanTag(tpid=vlan.ETHERTYPE_8021Q,
+                                  pcp=plan.inner.pcp, dei=plan.inner.dei,
+                                  vid=plan.inner.vid)
         out = vlan.build_frame(frame.dst, frame.src, [access_tag],
                                frame.ethertype, frame.payload)
-        port.last_frame_at = now
-        self._log("forward", direction="downlink", port=port.name,
-                  pair=list(pair), state=state)
+        return out.hex(), {"outer": None, "inner": access_tag.to_dict()}
+
+    def _finalize_locked(self, plan: ForwardPlan, output_hex: str,
+                         output_tags: dict, now: float) -> Decision:
+        """Output completion: re-validate the decision-time entry.
+
+        The frame always keeps its decision-time output, tags and forwarding
+        event.  The port's last-frame time is updated only when the exact
+        Binding/Retention object captured at decision time is still in force.
+        A rebind, reclaim, release, unbind or retention expiry replaces or
+        removes that object, so even re-acquiring the same pair on the same
+        port does not count — only the original event remains.
+        """
+        port = self.ports[plan.ingress_port] if plan.kind == "uplink" \
+            else self.ports[plan.egress_port]
+        if plan.kind == "uplink":
+            still_valid = port.active is plan.entry
+        elif plan.state == "active":
+            still_valid = port.active is plan.entry
+        else:  # downlink delivered via a retained entry at decision time
+            still_valid = any(r is plan.entry for r in port.retained)
+        if still_valid:
+            port.last_frame_at = now
+            port.last_frame_wall = self._wall_clock()
         return Decision(
-            action="forward", direction="downlink", ingress_port="uplink",
-            egress_port=port.name, ingress_binding=pair, egress_binding=pair,
-            drop_reason=None, output_frame=out.hex(),
-            output_tags={"outer": None, "inner": access_tag.to_dict()},
-            detail=(f"pop 802.1ad outer; deliver C-VID {pair[1]} to {port.name} "
-                    f"({state})"),
-            at=now,
+            action="forward", direction=plan.kind,
+            ingress_port=plan.ingress_port, egress_port=plan.egress_port,
+            ingress_binding=plan.pair, egress_binding=plan.pair,
+            drop_reason=None, output_frame=output_hex,
+            output_tags=output_tags, detail=plan.detail, at=now,
+            decided_at=plan.decided_at, completed_at=now,
+            entry_valid_at_completion=still_valid,
         )
 
     # --------------------------------------------------------------- views
@@ -571,12 +777,15 @@ class Switch:
                         for r in p.retained
                     ],
                     "last_frame_at": p.last_frame_at,
+                    "last_frame_wall": p.last_frame_wall,
                     "state": "bound" if p.active else "unbound",
                 }
                 for p in self.ports.values()
             ],
             "uplink": "trunk",
             "default_retention": self.default_retention,
+            "long_frame_bytes": self.long_frame_bytes,
+            "gate": self.gate.status(),
         }
 
     def state(self) -> dict:
@@ -599,3 +808,25 @@ class Switch:
         with self._lock:
             expired = self._sweep_locked()
             return {"expired": expired, "state": self._snapshot()}
+
+    # --------------------------------------------------------- stage gates
+    def pause_stage(self, stage: str) -> dict:
+        if stage not in VALID_STAGES:
+            raise EngineError(f"unknown stage {stage!r}; expected one of "
+                              f"{VALID_STAGES}", code="bad_stage", status=400)
+        self.gate.pause(stage)
+        return self.gate.status()
+
+    def resume_stage(self, stage: str) -> dict:
+        if stage not in VALID_STAGES:
+            raise EngineError(f"unknown stage {stage!r}; expected one of "
+                              f"{VALID_STAGES}", code="bad_stage", status=400)
+        self.gate.resume(stage)
+        return self.gate.status()
+
+    def gate_status(self) -> dict:
+        return self.gate.status()
+
+    def reset_gate(self) -> dict:
+        self.gate.reset()
+        return self.gate.status()

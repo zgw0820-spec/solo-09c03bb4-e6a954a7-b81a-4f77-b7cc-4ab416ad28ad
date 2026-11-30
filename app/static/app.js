@@ -6,7 +6,11 @@ const state = {
   snapshot: null,
   fetchedAt: 0,
   selectedPort: "P1",
-  lastDecision: null,
+  // Concurrent frame trials: every submission gets its own result card, so a
+  // long frame parked at a stage never overwrites a short frame's result.
+  results: [],
+  resultSeq: 0,
+  inflight: 0,
   countdownTimer: null,
 };
 
@@ -129,6 +133,44 @@ function renderPorts(snapshot) {
   }
 }
 
+function fmtWallTime(ts) {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function renderPortTimes(snapshot) {
+  const host = $("port-times");
+  if (!host) return;
+  host.innerHTML = "";
+  for (const port of snapshot.ports) {
+    const cell = el("div", "port-time-cell");
+    cell.appendChild(el("span", "port-time-name", port.name));
+    const time = el("span", port.last_frame_wall ? "port-time-value" : "port-time-empty",
+      port.last_frame_wall ? fmtWallTime(port.last_frame_wall) : "无收发");
+    cell.appendChild(time);
+    host.appendChild(cell);
+  }
+}
+
+function renderGate(snapshot) {
+  const gate = snapshot && snapshot.gate;
+  if (!gate) return;
+  const threshold = $("long-threshold");
+  if (threshold && snapshot.long_frame_bytes) threshold.textContent = snapshot.long_frame_bytes;
+  for (const stage of ["decode", "assemble"]) {
+    const stat = $(`gate-${stage}-stat`);
+    if (stat) stat.textContent = `${gate.parked[stage]} 驻留 / ${gate.released[stage]} 放行`;
+  }
+  const summary = $("gate-summary");
+  if (summary) {
+    const paused = Object.entries(gate.paused).filter(([, v]) => v).map(([k]) => k);
+    summary.textContent = paused.length
+      ? `已暂停：${paused.join("、")}（仅长帧驻留，短帧直通）`
+      : "闸门空闲";
+    summary.className = paused.length ? "hint gate-busy" : "hint";
+  }
+}
+
 function renderEvents(events) {
   const host = $("events");
   host.innerHTML = "";
@@ -203,6 +245,8 @@ function renderSnapshot(snapshot) {
   }
   select.value = state.selectedPort;
   if (!ingress.value) ingress.value = "uplink";
+  renderPortTimes(snapshot);
+  renderGate(snapshot);
 }
 
 const SEG = {
@@ -232,42 +276,57 @@ function colorizeFrame(hex) {
 }
 
 function renderResult(decision) {
-  const host = $("result");
-  host.innerHTML = "";
-  state.lastDecision = decision;
-  const badge = $("result-badge");
-  if (!decision) {
-    badge.className = "badge badge-idle";
-    badge.textContent = "等待注入";
-    host.appendChild(el("p", "muted", "从接入口或上联送入一帧，查看出口、输出帧或丢弃原因。"));
-    return;
-  }
-  const ok = decision.action === "forward";
-  badge.className = `badge ${ok ? "badge-ok" : "badge-drop"}`;
-  badge.textContent = ok ? `转发 · ${decision.direction === "uplink" ? "上行" : "下行"}` : `丢弃 · ${decision.drop_reason}`;
+  // Backwards-compatible entry point: append one result card and scroll to it.
+  addResultCard(decision, { ingress: decision.ingress_port });
+}
 
-  const headline = el("div", "result-headline");
+function addResultCard(decision, meta) {
+  const host = $("result");
+  const placeholder = host.querySelector(".muted");
+  if (placeholder) placeholder.remove();
+
+  const seq = ++state.resultSeq;
+  const card = el("div", "result-card");
+  card.dataset.seq = seq;
+  state.results.push({ seq, decision, meta });
+
+  const ok = decision.action === "forward";
+  const head = el("div", "result-card-head");
+  const id = el("span", "result-seq", `#${seq}`);
+  head.appendChild(id);
+  head.appendChild(el(
+    "span",
+    `badge ${ok ? "badge-ok" : "badge-drop"}`,
+    ok ? `转发 · ${decision.direction === "uplink" ? "上行" : "下行"}` : `丢弃 · ${decision.drop_reason}`
+  ));
+  head.appendChild(el("span", "result-ingress", `入口 ${meta.ingress || decision.ingress_port}`));
+  if (decision.completed_at !== null && decision.completed_at !== undefined) {
+    head.appendChild(el("span", "result-time",
+      `决策 ${decision.decided_at !== null && decision.decided_at !== undefined ? decision.decided_at.toFixed(2) : "-"} → 完成 ${Number(decision.completed_at).toFixed(2)}`));
+  }
+  if (ok && decision.entry_valid_at_completion === false) {
+    head.appendChild(el("span", "badge badge-stale", "原项已失效 · 仅记原事件"));
+  } else if (ok) {
+    head.appendChild(el("span", "badge badge-valid", "完成时原项有效"));
+  }
+  card.appendChild(head);
+
   const route = el("div", "route-arrow");
   route.appendChild(el("span", "route-node", decision.ingress_port));
   route.appendChild(el("span", "", "→"));
   route.appendChild(
-    el(
-      "span",
-      `route-node ${ok ? "egress-ok" : "egress-drop"}`,
-      ok ? decision.egress_port : "drop"
-    )
-  );  headline.appendChild(route);
-  host.appendChild(headline);
+    el("span", `route-node ${ok ? "egress-ok" : "egress-drop"}`,
+      ok ? decision.egress_port : "drop")
+  );
+  card.appendChild(route);
 
   const kv = el("dl", "kv");
   const row = (k, v, cls) => {
     kv.appendChild(el("dt", "", k));
-    const dd = el("dd", cls || "", v);
-    kv.appendChild(dd);
+    kv.appendChild(el("dd", cls || "", v));
   };
   row("方向", decision.direction === "uplink" ? "接入口 → 上联（push 外层）" : "上联 → 接入口（pop 外层）");
   row("入口绑定", fmtPair(decision.ingress_binding));
-  if (ok) row("出口", `${decision.egress_port}`);
   if (!ok) row("丢弃原因", decision.drop_reason, "drop-reason");
   row("说明", decision.detail);
   if (ok && decision.output_tags) {
@@ -275,15 +334,42 @@ function renderResult(decision) {
     if (ot.outer) row("外层 802.1ad", `VID ${ot.outer.vid} · PCP ${ot.outer.pcp} · TPID ${ot.outer.tpid}`);
     if (ot.inner) row("内层 802.1Q", `VID ${ot.inner.vid} · PCP ${ot.inner.pcp} · TPID ${ot.inner.tpid}`);
   }
-  host.appendChild(kv);
+  card.appendChild(kv);
 
   if (ok && decision.output_frame) {
-    const label = el("div", "hint", "输出帧（十六进制）");
-    host.appendChild(label);
+    card.appendChild(el("div", "hint", "输出帧（十六进制）"));
     const out = el("div", "frame-out");
     out.innerHTML = colorizeFrame(decision.output_frame);
-    host.appendChild(out);
+    card.appendChild(out);
   }
+  host.appendChild(card);
+  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+
+  const badge = $("result-badge");
+  badge.className = `badge ${ok ? "badge-ok" : "badge-drop"}`;
+  badge.textContent = ok
+    ? `#${seq} 转发 · ${decision.direction === "uplink" ? "上行" : "下行"}`
+    : `#${seq} 丢弃 · ${decision.drop_reason}`;
+}
+
+function addPendingCard(ingress) {
+  const host = $("result");
+  const placeholder = host.querySelector(".muted");
+  if (placeholder) placeholder.remove();
+  const seq = ++state.resultSeq;
+  const card = el("div", "result-card result-pending");
+  card.dataset.seq = seq;
+  card.appendChild(el("span", "result-seq", `#${seq}`));
+  card.appendChild(el("span", "badge badge-idle", `处理中… 入口 ${ingress}`));
+  host.appendChild(card);
+  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  return { seq, card };
+}
+
+function resolvePendingCard(pending, decision, ingress) {
+  pending.card.remove();
+  state.resultSeq--; // keep numbering contiguous with the real card
+  addResultCard(decision, { ingress });
 }
 
 async function refresh(silent = true) {
@@ -332,6 +418,31 @@ function buildDownlinkFrame(svid, cvid) {
     "0800" +
     "4500001c0001000040110000c0a80101c0a80102" +
     "04d2005000080000"
+  );
+}
+
+// ~300 payload bytes keeps the whole frame comfortably above the long-frame
+// gate threshold (default 128 bytes) without touching frame semantics.
+const LONG_PAYLOAD = "ab".repeat(300);
+
+function buildLongAccessFrame(cvid) {
+  return (
+    macBytes(DEFAULT_DA) +
+    macBytes(DEFAULT_SA) +
+    tagHex("8100", cvid) +
+    "0800" +
+    LONG_PAYLOAD
+  );
+}
+
+function buildLongDownlinkFrame(svid, cvid) {
+  return (
+    macBytes(DEFAULT_DA) +
+    macBytes(DEFAULT_SA) +
+    tagHex("88a8", svid) +
+    tagHex("8100", cvid) +
+    "0800" +
+    LONG_PAYLOAD
   );
 }
 
@@ -402,14 +513,53 @@ function wireEvents() {
 
   $("frame-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const body = { ingress: $("frame-ingress").value, frame: $("frame-hex").value };
+    const ingress = $("frame-ingress").value;
+    const body = { ingress, frame: $("frame-hex").value };
+    // Do NOT await inside a shared slot: each trial gets its own pending card
+    // and its own result card, so concurrent submissions never overwrite each
+    // other (e.g. a parked long frame + an immediate short frame).
+    const pending = addPendingCard(ingress);
+    state.inflight++;
     try {
       const res = await api("/api/forward", { method: "POST", body: JSON.stringify(body) });
-      renderResult(res.decision);
+      resolvePendingCard(pending, res.decision, ingress);
       refresh();
     } catch (err) {
-      toast(err.message, "err");
+      pending.card.remove();
+      state.resultSeq--;
+      toast(`试帧失败：${err.message}`, "err");
+    } finally {
+      state.inflight--;
     }
+  });
+
+  document.querySelectorAll("[data-gate]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const action = btn.dataset.gate; // pause | resume
+      const stage = btn.dataset.stage;
+      try {
+        const res = await api(`/api/debug/gate/${action}`, {
+          method: "POST",
+          body: JSON.stringify({ stage }),
+        });
+        renderGate({ gate: res.gate, long_frame_bytes: state.snapshot && state.snapshot.long_frame_bytes });
+        toast(`${stage === "decode" ? "解码" : "组帧"}闸门已${action === "pause" ? "暂停（仅长帧驻留）" : "恢复"}`, "ok");
+        refresh();
+      } catch (err) {
+        toast(`闸门操作失败：${err.message}`, "err");
+      }
+    });
+  });
+
+  $("clear-results").addEventListener("click", () => {
+    state.results = [];
+    state.resultSeq = 0;
+    const host = $("result");
+    host.innerHTML = "";
+    host.appendChild(el("p", "muted", "从接入口或上联送入一帧，查看出口、输出帧、完成时刻校验或丢弃原因。并发试帧的结果会逐条追加。"));
+    const badge = $("result-badge");
+    badge.className = "badge badge-idle";
+    badge.textContent = "等待注入";
   });
 
   document.querySelectorAll("[data-preset]").forEach((btn) => {
@@ -430,6 +580,17 @@ function wireEvents() {
       } else if (kind === "downlink-untagged") {
         $("frame-hex").value =
           macBytes(DEFAULT_DA) + macBytes(DEFAULT_SA) + "0800" + "4500001c0001000040110000c0a80101c0a80102";
+      } else if (kind === "uplink-long") {
+        if (!port || !port.bound) {
+          toast(`端口 ${ingress} 尚未绑定，无法生成上行长帧`, "err");
+          return;
+        }
+        $("frame-hex").value = buildLongAccessFrame(port.customer_vid);
+      } else if (kind === "downlink-long") {
+        $("frame-hex").value = buildLongDownlinkFrame(
+          Number($("dl-svid").value),
+          Number($("dl-cvid").value)
+        );
       }
       updateFrameLen();
     });
@@ -455,7 +616,13 @@ function wireEvents() {
     try {
       const res = await api("/api/reset", { method: "POST", body: "{}" });
       renderSnapshot(res.state);
-      renderResult(null);
+      state.results = [];
+      state.resultSeq = 0;
+      $("result").innerHTML = "";
+      $("result").appendChild(el("p", "muted", "从接入口或上联送入一帧，查看出口、输出帧、完成时刻校验或丢弃原因。并发试帧的结果会逐条追加。"));
+      const badge = $("result-badge");
+      badge.className = "badge badge-idle";
+      badge.textContent = "等待注入";
       toast("演练已重置", "ok");
       refresh();
     } catch (err) {

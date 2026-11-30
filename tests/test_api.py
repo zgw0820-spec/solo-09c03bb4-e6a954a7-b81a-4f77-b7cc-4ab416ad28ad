@@ -122,3 +122,96 @@ def test_sweep_and_events(client):
 def test_static_assets(client):
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/styles.css").status_code == 200
+
+
+# ----------------------------------------------------- pipeline stage gate API
+def test_gate_status_endpoint(client):
+    r = client.get("/api/debug/gate")
+    assert r.status_code == 200
+    gate = r.json()["gate"]
+    assert gate["paused"] == {"decode": False, "assemble": False}
+    assert "parked" in gate and "released" in gate
+
+
+def test_gate_pause_resume_endpoint(client):
+    r = client.post("/api/debug/gate/pause", json={"stage": "decode"})
+    assert r.status_code == 200
+    assert r.json()["gate"]["paused"]["decode"] is True
+    r = client.post("/api/debug/gate/resume", json={"stage": "decode"})
+    assert r.json()["gate"]["paused"]["decode"] is False
+
+
+def test_gate_unknown_stage_returns_400(client):
+    r = client.post("/api/debug/gate/pause", json={"stage": "transmit"})
+    assert r.status_code == 400
+    assert r.json()["detail"]["code"] == "bad_stage"
+
+
+def test_forward_decision_exposes_pipeline_timestamps(client):
+    client.post("/api/bind", json={"port": "P1", "svid": 100, "cvid": 10})
+    r = client.post("/api/forward", json={"ingress": "P1", "frame": access_frame(10)})
+    decision = r.json()["decision"]
+    assert decision["entry_valid_at_completion"] is True
+    assert decision["decided_at"] is not None
+    assert decision["completed_at"] is not None
+
+
+def test_state_exposes_last_frame_wall_and_gate(client):
+    client.post("/api/bind", json={"port": "P1", "svid": 100, "cvid": 10})
+    client.post("/api/forward", json={"ingress": "P1", "frame": access_frame(10)})
+    snap = client.get("/api/state").json()
+    p1 = next(p for p in snap["ports"] if p["name"] == "P1")
+    assert p1["last_frame_at"] is not None
+    assert p1["last_frame_wall"] is not None
+    assert snap["long_frame_bytes"] >= 1
+    assert "gate" in snap
+
+
+# ------------------------------------------------------- HTTP-level concurrency
+def test_parked_long_frame_does_not_block_http_short_frame_and_rebind(client):
+    import threading
+    import time
+
+    from tests.helpers import long_access_frame
+
+    client.post("/api/bind", json={"port": "P1", "svid": 100, "cvid": 10})
+    client.post("/api/bind", json={"port": "P2", "svid": 200, "cvid": 20})
+    client.post("/api/debug/gate/pause", json={"stage": "assemble"})
+
+    box = {}
+
+    def send_long():
+        box["resp"] = client.post(
+            "/api/forward", json={"ingress": "P1", "frame": long_access_frame(10)}
+        ).json()["decision"]
+
+    worker = threading.Thread(target=send_long)
+    worker.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        gate = client.get("/api/debug/gate").json()["gate"]
+        if gate["parked"]["assemble"] >= 1:
+            break
+        time.sleep(0.02)
+    assert client.get("/api/debug/gate").json()["gate"]["parked"]["assemble"] >= 1
+
+    # These HTTP calls must complete while the long frame is parked.
+    short = client.post(
+        "/api/forward", json={"ingress": "P2", "frame": access_frame(20)}
+    ).json()["decision"]
+    assert short["action"] == "forward"
+    rebind = client.post("/api/bind", json={
+        "port": "P1", "svid": 300, "cvid": 30, "retention_seconds": 30
+    }).json()["state"]
+    p1 = next(p for p in rebind["ports"] if p["name"] == "P1")
+    assert p1["active"] == {"svid": 300, "cvid": 30}
+
+    client.post("/api/debug/gate/resume", json={"stage": "assemble"})
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    # The parked frame keeps its decision-time snapshot but cannot update P1.
+    assert box["resp"]["egress_binding"] == {"svid": 100, "cvid": 10}
+    assert box["resp"]["entry_valid_at_completion"] is False
+    snap = client.get("/api/state").json()
+    p1 = next(p for p in snap["ports"] if p["name"] == "P1")
+    assert p1["last_frame_wall"] is None

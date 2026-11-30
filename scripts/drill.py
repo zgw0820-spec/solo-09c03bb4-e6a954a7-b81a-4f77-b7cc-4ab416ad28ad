@@ -14,6 +14,12 @@ Scenario covered (mirrors the delivery checklist):
     7. P2 now gets (100,10)                  -> allowed (window lapsed)
     8. P1 reclaimed early test                -> with a fresh hold: reclaim, wait
                                                 past deadline, both directions OK
+    9. (renumbered into 13) stats
+   10. long frame parked at decode            -> short frame + rebind finish first
+   11. long frame parked at assemble          -> output keeps the decision-time
+                                                snapshot; rebound entry invalidates
+                                                the completion-time port update
+   12. retention expiry during assemble       -> original event only, no port update
 Exit code 0 only if every check passes.
 """
 
@@ -22,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -54,6 +61,17 @@ def downlink(svid: int, cvid: int) -> str:
             + tag(0x8100, cvid) + "0800" + "deadbeef")
 
 
+def long_access(cvid: int) -> str:
+    """Oversized access frame (>= long-frame threshold) for gate drills."""
+    return ("ffffffffffff" + "001122334455" + tag(0x8100, cvid)
+            + "0800" + "ab" * 300)
+
+
+def long_downlink(svid: int, cvid: int) -> str:
+    return ("ffffffffffff" + "001122334455" + tag(0x88A8, svid)
+            + tag(0x8100, cvid) + "0800" + "cd" * 300)
+
+
 class Drill:
     def __init__(self, base: str):
         self.base = base.rstrip("/")
@@ -81,6 +99,23 @@ class Drill:
 
     def ports(self) -> dict:
         return {p["name"]: p for p in self.state()["ports"]}
+
+    def gate(self, action: str, stage: str):
+        return self.post(f"/api/debug/gate/{action}", {"stage": stage})
+
+    def gate_wait_parked(self, stage: str, count: int = 1, timeout: float = 10.0,
+                         baseline: int = 0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _, body = http("GET", self.base + "/api/debug/gate")
+            if body["gate"]["parked"][stage] >= baseline + count:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def gate_parked_count(self, stage: str) -> int:
+        _, body = http("GET", self.base + "/api/debug/gate")
+        return body["gate"]["parked"][stage]
 
     # ------------------------------------------------------------------
     def run(self) -> int:
@@ -182,15 +217,134 @@ class Drill:
         self.check(d["action"] == "drop" and d["drop_reason"] == "OLD_PAIR_EXPIRED",
                    "the pair displaced by reclaim expired on its own clock")
 
-        print("\n[9] stats")
+        print("\n[10] long frame parked at DECODE — short frame + rebind finish first")
+        s, _ = self.gate("pause", "decode")
+        self.check(s == 200, "decode gate paused")
+        p1_pair = self.ports()["P1"]["active"]
+        box = {}
+
+        def long_decode():
+            # Access frame tagged C-VID 10; whether it matches depends on the
+            # binding table in force when decode finally runs.
+            box["status"], box["body"] = self.post(
+                "/api/forward", {"ingress": "P1", "frame": long_access(10)})
+
+        worker = threading.Thread(target=long_decode)
+        worker.start()
+        self.check(self.gate_wait_parked("decode", 1), "long frame parked at decode gate")
+
+        # P1's active pair at this moment is whatever the previous steps left.
+        short = self.forward("P2", access_frame(10))
+        self.check(short["action"] == "forward", "short frame completes while decode is paused")
+        s, body = self.post("/api/bind", {"port": "P2", "svid": 500, "cvid": 50,
+                                          "retention_seconds": 30})
+        self.check(s == 200 and body["state"]["ports"][1]["active"]["svid"] == 500,
+                   "rebind completes while long frame is parked at decode")
+        s, _ = self.gate("resume", "decode")
+        worker.join(timeout=10)
+        self.check(not worker.is_alive(), "parked long frame released after decode resume")
+        # The frame only decodes after resume, so it is judged against P1's
+        # current table: cvid 10 matches only if P1's active C-VID is 10.
+        decision = box["body"]["decision"]
+        if p1_pair["cvid"] == 10:
+            self.check(decision["action"] == "forward"
+                       and decision["egress_binding"] == p1_pair,
+                       "long frame decoded against the post-pause binding table")
+        else:
+            self.check(decision["action"] == "drop"
+                       and decision["drop_reason"] == "CVID_MISMATCH",
+                       f"long frame judged post-decode against P1 {p1_pair} -> CVID_MISMATCH")
+
+        print("\n[11] long frame parked at ASSEMBLE — snapshot framing + completion rule")
+        # Rebind P1 to a known pair so assertions are deterministic.
+        self.post("/api/bind", {"port": "P1", "svid": 100, "cvid": 10,
+                                "retention_seconds": 30})
+        s, _ = self.gate("pause", "assemble")
+        self.check(s == 200, "assemble gate paused")
+        baseline = self.gate_parked_count("assemble")
+        box2 = {}
+
+        def long_assemble():
+            box2["status"], box2["body"] = self.post(
+                "/api/forward", {"ingress": "P1", "frame": long_access(10)})
+
+        worker = threading.Thread(target=long_assemble)
+        worker.start()
+        self.check(self.gate_wait_parked("assemble", 1, baseline=baseline),
+                   "long frame parked at assemble gate")
+
+        # The forwarding event was already logged at decision time ...
+        _, ev = http("GET", self.base + "/api/events?limit=200")
+        last_fwd = [e for e in ev["events"] if e["kind"] == "forward"][-1]
+        self.check(last_fwd["port"] == "P1" and last_fwd["pair"] == [100, 10],
+                   "forwarding event recorded with decision-time port and pair")
+
+        # ... short frame on another port and a rebind still go through.
+        short2 = self.forward("P2", access_frame(50))
+        self.check(short2["action"] == "forward", "short frame completes while assemble is paused")
+        self.post("/api/bind", {"port": "P1", "svid": 300, "cvid": 30,
+                                "retention_seconds": 30})
+        ports = self.ports()
+        self.check(ports["P1"]["active"] == {"svid": 300, "cvid": 30},
+                   "P1 rebind completes while its long frame is being assembled")
+        last_before = ports["P1"]["last_frame_wall"]
+
+        s, _ = self.gate("resume", "assemble")
+        worker.join(timeout=10)
+        self.check(not worker.is_alive(), "parked long frame released after assemble resume")
+        dec = box2["body"]["decision"]
+        self.check(dec["action"] == "forward"
+                   and dec["egress_binding"] == {"svid": 100, "cvid": 10},
+                   "long frame keeps the decision-time (100,10) output")
+        self.check(dec["entry_valid_at_completion"] is False,
+                   "completion flags the original binding as no longer in force")
+        ports = self.ports()
+        self.check(ports["P1"]["last_frame_wall"] == last_before,
+                   "P1 last-frame time NOT updated: original entry was rebound")
+
+        print("\n[12] retained pair expiry during assemble -> only the original event remains")
+        self.post("/api/reset", {})
+        self.post("/api/bind", {"port": "P1", "svid": 100, "cvid": 10})
+        self.post("/api/bind", {"port": "P1", "svid": 300, "cvid": 30,
+                                "retention_seconds": 2})
+        self.gate("pause", "assemble")
+        baseline12 = self.gate_parked_count("assemble")
+        box3 = {}
+
+        def long_down():
+            box3["status"], box3["body"] = self.post(
+                "/api/forward", {"ingress": "uplink", "frame": long_downlink(100, 10)})
+
+        worker = threading.Thread(target=long_down)
+        worker.start()
+        self.check(self.gate_wait_parked("assemble", 1, baseline=baseline12),
+                   "downlink long frame parked at assemble")
+        time.sleep(2.5)  # let the (100,10) retention window lapse
+        self.gate("resume", "assemble")
+        worker.join(timeout=10)
+        dec = box3["body"]["decision"]
+        self.check(dec["action"] == "forward" and dec["egress_port"] == "P1",
+                   "frame still delivers per its original decision")
+        self.check(dec["entry_valid_at_completion"] is False,
+                   "retention expiry invalidates completion-time update")
+        self.check(self.ports()["P1"]["last_frame_wall"] is None,
+                   "no last-frame update after retained entry expired")
+
+        self.gate("resume", "decode")
+        self.gate("resume", "assemble")
+
+        print("\n[13] stats")
         _, events = http("GET", self.base + "/api/events?limit=200")
         kinds = {}
         for ev in events["events"]:
             kinds[ev["kind"]] = kinds.get(ev["kind"], 0) + 1
-        print("  events:", kinds)
-        self.check(kinds.get("conflict", 0) >= 1, "conflict was recorded in the event log")
+        print("  events (since last reset):", kinds)
+        # The reset in step 12 cleared earlier events; assert on what this
+        # final scenario is guaranteed to have produced.
         self.check(kinds.get("retention_expired", 0) >= 1,
                    "retention expiry was recorded in the event log")
+        self.check(kinds.get("forward", 0) >= 1,
+                   "forwarding events were recorded at decision time")
 
         total = len(self.steps)
         print(f"\n{total - len(self.failures)}/{total} checks passed")
