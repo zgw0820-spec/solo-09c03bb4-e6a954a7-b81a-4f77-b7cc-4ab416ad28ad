@@ -1,0 +1,11 @@
+services:
+  qinq-drill:
+    build: .
+    image: qinq-drill:local
+    container_name: qinq-drill
+    ports:
+      - "${QINQ_PORT:-8000}:8000"
+    environment:
+      # Default retention window (seconds) for a rebound pair.
+      QINQ_RETENTION_SECONDS: "${QINQ_RETENTION_SECONDS:-30}"
+    restart: unless-stopped

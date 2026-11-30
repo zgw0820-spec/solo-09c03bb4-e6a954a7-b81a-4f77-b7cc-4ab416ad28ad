@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QinQ 双线共用上联 · 演练台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">Q</span>
+      <div>
+        <h1>QinQ 双线共用上联 · 演练台</h1>
+        <p class="sub">802.1ad 外层标签 · 内层 VLAN 可重号 · 换绑保留期</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <label class="retention-field">
+        <span>默认保留期</span>
+        <input id="default-retention" type="number" min="0" step="1" value="30" />
+        <span>秒</span>
+        <button id="apply-retention" class="btn btn-ghost">应用</button>
+      </label>
+      <button id="reset" class="btn btn-ghost">重置演练</button>
+      <span id="conn" class="conn">连接中…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ============================ topology ============================ -->
+    <section class="panel topology-panel">
+      <div class="panel-head">
+        <h2>拓扑与绑定</h2>
+        <span class="hint">点击接入口可载入绑定表单</span>
+      </div>
+
+      <div class="topology">
+        <div class="side-label customer-side">客户侧<br /><small>untagged / 802.1Q</small></div>
+        <div id="ports" class="port-stack"></div>
+        <div class="trunk-col">
+          <div class="trunk-line" aria-hidden="true"></div>
+          <div class="trunk-box">
+            <span class="trunk-title">802.1ad 上联</span>
+            <span class="trunk-sub">trunk · 双线共用</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="legend">
+        <span><i class="dot dot-inner"></i>内层 802.1Q C-VID</span>
+        <span><i class="dot dot-outer"></i>外层 802.1ad S-VID</span>
+        <span><i class="dot dot-retain"></i>保留期（仅下行）</span>
+        <span class="legend-note">同一 C-VID 可出现在不同 S-VID 下，组合 (S,C) 才是选口键</span>
+      </div>
+    </section>
+
+    <!-- ============================ controls ============================ -->
+    <section class="panel control-panel">
+      <div class="panel-head">
+        <h2>网管操作</h2>
+        <span class="hint">改绑 / 取回 / 解绑</span>
+      </div>
+
+      <form id="bind-form" class="form-grid">
+        <label>接入口
+          <select id="bind-port" required></select>
+        </label>
+        <label>外层 S-VID <small>802.1ad</small>
+          <input id="bind-svid" type="number" min="1" max="4094" value="100" required />
+        </label>
+        <label>内层 C-VID <small>802.1Q</small>
+          <input id="bind-cvid" type="number" min="1" max="4094" value="10" required />
+        </label>
+        <label>旧组合保留期 <small>秒，留空=默认，0=不保留</small>
+          <input id="bind-retention" type="number" min="0" step="1" placeholder="默认" />
+        </label>
+        <label class="check-line">
+          <input id="bind-keep-old" type="checkbox" checked />
+          <span>换绑后保留旧组合（保留期内旧组合下行仍回原端口）</span>
+        </label>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">提交绑定</button>
+          <button type="button" id="unbind-btn" class="btn btn-ghost">解绑当前口</button>
+          <button type="button" id="reclaim-btn" class="btn btn-ghost">提前取回旧组合</button>
+        </div>
+        <p class="hint form-note">
+          改绑后上行立即用新组合；旧组合进入保留期（默认取上方“默认保留期”，也可在下方单独设定），期间旧组合下行仍回原端口。
+          点击拓扑中接入口的紫色“保留”标签可提前取回该组合，取回后原期限作废、照常收发。
+        </p>
+      </form>
+
+      <div class="divider"></div>
+
+      <div class="panel-subhead">
+        <h3>帧注入</h3>
+        <span class="hint">十六进制，可带空格/冒号</span>
+      </div>
+      <form id="frame-form" class="frame-form">
+        <div class="frame-top">
+          <label>入口
+            <select id="frame-ingress"></select>
+          </label>
+          <div class="preset-group">
+            <button type="button" class="btn btn-chip" data-preset="uplink-from-port">按该口绑定生成上联帧</button>
+            <button type="button" class="btn btn-chip" data-preset="downlink-double">构造下行双标签帧</button>
+            <button type="button" class="btn btn-chip" data-preset="downlink-untagged">构造缺标签帧</button>
+          </div>
+        </div>
+        <div class="downlink-builder" id="downlink-builder">
+          <label>S-VID
+            <input id="dl-svid" type="number" min="1" max="4094" value="100" />
+          </label>
+          <label>C-VID
+            <input id="dl-cvid" type="number" min="1" max="4094" value="10" />
+          </label>
+          <span class="hint">构造下行帧时使用</span>
+        </div>
+        <textarea id="frame-hex" spellcheck="false" rows="4"
+          placeholder="ff ff ff ff ff ff 00 11 22 33 44 55 81 00 00 0a 08 00 ..."></textarea>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">送入交换机</button>
+          <span class="hint" id="frame-len"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- ============================ result ============================ -->
+    <section class="panel result-panel">
+      <div class="panel-head">
+        <h2>转发结果</h2>
+        <span id="result-badge" class="badge badge-idle">等待注入</span>
+      </div>
+      <div id="result" class="result-body">
+        <p class="muted">从接入口或上联送入一帧，查看出口、输出帧或丢弃原因。</p>
+      </div>
+    </section>
+
+    <!-- ============================ events ============================ -->
+    <section class="panel event-panel">
+      <div class="panel-head">
+        <h2>事件</h2>
+        <span class="hint">最近 40 条</span>
+      </div>
+      <ol id="events" class="event-list"></ol>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
